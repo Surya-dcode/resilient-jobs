@@ -1,6 +1,6 @@
 # resilient-jobs
 
-resilient-jobs is a small background job queue and worker for Python, stored in a single SQLite file. A job that is running when its worker crashes, is killed, or is restarted gets picked up again by another worker, and the results it already saved are not written a second time. It has no runtime dependencies outside the standard library.
+Background jobs get cut off midway by crashes, restarts and out-of-memory kills, and a simple queue then either loses track of the job or runs it again from scratch. resilient-jobs is a small background job queue and worker for Python, stored in a single SQLite file. A job that is running when its worker crashes, is killed, or is restarted gets picked up again by another worker, and the results it already saved are not written a second time. It has no runtime dependencies outside the standard library.
 
 ## The problem
 
@@ -41,7 +41,7 @@ This project shows one way to handle that with a few well-understood pieces: an 
 
 ## Quick start
 
-Requires Python 3.11 or newer on Linux or macOS.
+You need Python 3.11 or newer on Linux or macOS.
 
 ```bash
 pip install -e .
@@ -150,7 +150,7 @@ Test: `test_heartbeats_keep_a_long_job_alive`.
 heartbeat lost: worker host:85489:a99ada/0 last seen 2.2s ago (stale_after=2s) during attempt 1
 ```
 
-Every worker runs the reaper once at startup and then on a timer (every `stale_after / 2` seconds by default), so as long as any worker is up, abandoned jobs come back. It can also be run by hand with `resjobs reap`.
+Every worker runs the reaper once at startup and then on a timer (every `stale_after / 2` seconds by default), so as long as any worker is up, abandoned jobs come back. You can also run the reaper by hand with `resjobs reap`.
 
 The attempt counter goes up when a job is claimed, not when it ends. An attempt that dies along with its process is therefore already counted when the reaper sees it, and a job that crashes its worker every time still stops after `max_attempts`.
 
@@ -173,11 +173,11 @@ Tests: `test_handler_that_fails_twice_then_succeeds`, `test_handler_that_always_
 
 ### 5. Idempotent results
 
-`ctx.save_result(key, value)` writes to a `results` table with `UNIQUE (job_id, key)`, using `INSERT ... ON CONFLICT (job_id, key) DO NOTHING`. It returns `True` only for the call that actually wrote the row. A job re-run after a crash can call `save_result` for a key that is already there and nothing changes; the first value stays. `ctx.already_done(key)` lets the handler skip the work for that step entirely.
+`ctx.save_result(key, value)` writes to a `results` table with `UNIQUE (job_id, key)`, using `INSERT ... ON CONFLICT (job_id, key) DO NOTHING`. It returns `True` only for the call that actually wrote the row. If a job re-run after a crash calls `save_result` for a key that is already there, nothing changes and the first value stays. `ctx.already_done(key)` lets the handler skip the work for that step entirely.
 
-Before inserting, `save_result` checks in the same transaction that the caller still holds the lease, and raises `LeaseLost` if not.
+Before inserting, `save_result` checks in the same transaction that the caller still holds the lease, and raises `LeaseLost` if it does not.
 
-To be precise about what this gives you: execution is at least once, and results stored through `save_result` are exactly once per key. A step that was in progress when the worker died will run again. Side effects outside the database (an email, a payment) need their own idempotency key, and the job id plus the step name makes a good one.
+Execution is at least once, and results stored through `save_result` are exactly once per key. A step that was in progress when the worker died will run again. Side effects outside the database (an email, a payment) need their own idempotency key, and the job id plus the step name makes a good one.
 
 Tests: `test_save_result_writes_each_key_once`, `test_results_survive_into_the_next_attempt`, and the crash test.
 
@@ -189,7 +189,7 @@ Tests: `test_stop_lets_the_running_job_finish_and_takes_no_more`, `test_grace_ti
 
 ## Try the crash demo
 
-The quickest way is the script that does every step for you:
+The quickest way to see recovery in action is the script that runs every step for you:
 
 ```bash
 python examples/crash_demo.py
@@ -217,7 +217,7 @@ INFO resjobs-slot-0 job 1 (build_report) attempt 2/3 started
 
 To do it by hand, use two terminals in the `examples/` folder.
 
-Terminal 1, add a job and start a worker:
+In terminal 1, add a job and start a worker:
 
 ```bash
 cd examples
@@ -225,7 +225,7 @@ resjobs enqueue build_report --db demo.db --payload '{"sections": 8}'
 resjobs worker --db demo.db --module slow_task --heartbeat-interval 1 --stale-after 5
 ```
 
-Terminal 2, after a few sections have been saved, kill the worker without letting it clean up, then look at the job:
+In terminal 2, after a few sections have been saved, kill the worker without letting it clean up, then look at the job:
 
 ```bash
 cd examples
@@ -238,15 +238,15 @@ Back in terminal 1, start the worker again with the same command. About five sec
 
 ## Limitations
 
-- **One SQLite file on one machine.** Every worker must open the same file on a local disk. SQLite's WAL mode uses shared memory, so it does not work across machines or over network filesystems such as NFS or SMB.
-- **Not built for high throughput.** SQLite allows one writer at a time, and every claim, heartbeat, result and status change is a short write transaction with `synchronous = FULL`. That is fine for jobs that take seconds or minutes, and a poor fit for many small jobs per second.
-- **Polling.** Idle workers check for new jobs every `poll_interval` seconds (default 0.5), so a new job can wait that long before it starts.
-- **Wall-clock time.** Heartbeat age is measured with `time.time()`. A large clock jump can make a healthy job look stale, or delay recovery of a dead one.
-- **Threads.** Jobs run in threads inside a worker process. For CPU-heavy Python work, run more worker processes with a lower `concurrency` each.
-- **No cleanup.** Finished jobs, their results and their history stay in the file until you delete them.
-- **No priorities, schedules or job dependencies.**
+- It needs one SQLite file on one machine. Every worker must open the same file on a local disk. SQLite's WAL mode uses shared memory, so it does not work across machines or over network filesystems such as NFS or SMB.
+- It is not built for high throughput. SQLite allows one writer at a time, and every claim, heartbeat, result and status change is a short write transaction with `synchronous = FULL`. That is fine for jobs that take seconds or minutes, and a poor fit for many small jobs per second.
+- Idle workers poll for new jobs every `poll_interval` seconds (default 0.5), so a new job can wait that long before it starts.
+- Heartbeat age is measured with wall-clock time (`time.time()`). A large clock jump can make a healthy job look stale, or delay recovery of a dead one.
+- Jobs run in threads inside a worker process. For CPU-heavy Python work, run more worker processes with a lower `concurrency` each.
+- Nothing is cleaned up automatically: finished jobs, their results and their history stay in the file until you delete them.
+- There are no priorities, schedules or job dependencies.
 
-When to use something else:
+Other tools are a better fit when:
 
 - Several machines need to share one queue, or you already run Postgres: a jobs table claimed with `SELECT ... FOR UPDATE SKIP LOCKED` follows the same pattern as this project, with many concurrent writers. Procrastinate is a Python library built that way.
 - You need high throughput or low latency and already run Redis: RQ, Dramatiq or arq.
